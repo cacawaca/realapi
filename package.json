@@ -1,0 +1,38 @@
+{
+  "name": "realapi",
+  "version": "0.1.0",
+  "description": "Shows AI coding assistants the API of the package version that is really installed, instead of the one they remember. CLI and MCP server for npm and Python packages.",
+  "type": "module",
+  "bin": {
+    "realapi": "bin/realapi.js"
+  },
+  "exports": "./src/index.js",
+  "files": [
+    "bin",
+    "src",
+    "README.ru.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "ai",
+    "llm",
+    "mcp",
+    "mcp-server",
+    "hallucination",
+    "coding-agent",
+    "claude-code",
+    "typescript",
+    "python",
+    "api"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cacawaca/realapi.git"
+  }
+}
