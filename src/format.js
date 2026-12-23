@@ -95,16 +95,16 @@ export function formatList(result, { all = false } = {}) {
 export function formatShow(result) {
   const at = locator(result.root);
   const lines = header(result);
-  if (result.state !== 'found') return [...lines, '', ...notFound(result, at)].join('\n');
+  if (!result.detail) return [...lines, '', ...notFound(result, at)].join('\n');
   const { detail } = result;
   lines.push('');
+  if (result.state !== 'found') lines.push(`UNKNOWN whether it exists here: ${problemLines([result.reason], at)[2].trim()}`);
   if (detail.from) lines.push(`${detail.name}, inherited from ${detail.from}`);
   if (detail.deprecated) lines.push('DEPRECATED');
   if (detail.typeOnly && result.language === 'js') lines.push('Type only: it does not exist when the code runs.');
   const shown = detail.decls.slice(0, 40);
   for (const d of shown) lines.push(`${withName({ name: detail.name, kind: detail.kind, signature: cutSignature(d, at) })}`, `    ${at(d.file, d.line)}`);
   if (detail.decls.length > shown.length) lines.push(`and ${detail.decls.length - shown.length} more declarations`);
-  if (detail.condition) lines.push(`Defined only if ${detail.condition}`);
   if (detail.note) lines.push(detail.note);
   if (detail.doc) {
     const doc = detail.doc.split('\n');

@@ -56,7 +56,7 @@ async function main() {
       need(args.length !== 2, 'show <package> <symbol>');
       const result = show(args[0], args[1], options);
       print(result, formatShow);
-      return result.state === 'found' ? 0 : 1;
+      return result.detail ? 0 : 1;
     }
     case 'search': {
       need(args.length < 2, 'search <package> <words>...');

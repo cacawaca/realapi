@@ -13,6 +13,7 @@ try { list('json', { lang: 'py' }); } catch (error) { if (!(error instanceof Pyt
 /** Checks lines that each look up one name; returns the verdict per line and asserts that nothing was dropped. */
 function verdicts(result, lines) {
   assert.equal(result.checked, result.found + result.findings.length + result.unknown.length);
+  assert.deepEqual([result.notInstalled, result.projectModules ?? []], [[], []], 'nothing was skipped');
   return lines.map((_, i) => (result.findings.some((f) => f.line === i + 1) ? 'missing' : result.unknown.some((u) => u.line === i + 1) ? 'unknown' : 'found'));
 }
 
@@ -26,6 +27,11 @@ const KNOWN = { 'os.path': ['join', 'exists', 'splitext'], json: ['loads', 'deco
 const PACKAGES = {
   'lib/__init__.py': 'from . import core\nfrom .core import get as fetch\nfrom .gone import lost\n__all__ = ["fetch"]\n', 'lib/core.py': 'def get(): ...\nfrom . import helpers as tools\n', 'lib/helpers.py': 'x = 1\n',
   'aliased/__init__.py': 'import sys\nfrom . import real as short\nsys.modules["aliased.short"] = short\n', 'aliased/real.py': 'def go(): ...\n',
+  'maybe.py': '__all__ = ["promised"]\nif cond():\n    either = 1\n    sometimes = promised = 1\n    __all__ += ["sometimes"]\nelse:\n    either = 2\nif a: third = 1\nelif b: third = 2\nelse: third = 3\nif a:\n    if b: nested = 1\n    else: other = 1\nalways = 1\n',
+  'passes.py': 'from maybe import sometimes, always\nif c():\n    from starred_ import *\n', 'starred_.py': 'starred = 1\n',
+  // The platform is that of the test; the Python version comes from pyvenv.cfg, not from the Python that runs the reader.
+  'here.py': `import sys, os\nif sys.platform == "${process.platform}":\n    mine = 1\n    from only_a import *\nelse:\n    theirs = 1\n    from only_b import *\nif sys.version_info < (3, 7):\n    old = 1\nelif not sys.version_info[:2] == (2, 7):\n    new = 1\n`,
+  'only_a.py': 'module_a = 1\n', 'only_b.py': 'module_b = 1\n',
   'lazy.py': 'def __getattr__(n): ...\n', 'stubbed.py': 'a = b = 1\n', 'stubbed.pyi': 'a: int\n', 'binary.pyd': '', 'starry.py': 'from lib.core import *\nfrom binary import *\n', 'space/part/__init__.py': 'x = 1\n',
 };
 // [module, name, verdict], so that both commands cannot be wrong in the same way.
@@ -34,6 +40,8 @@ const EXPECTED = [
   ['lib.core', 'get', 'found'], ['lib.core', 'tools', 'found'], ['lib.core', 'put', 'missing'], ['lib.core', '__path__', 'missing'], ['lib.core.tools', 'x', 'unknown'], ['lib.core.get', 'x', 'missing'], ['lib.nope', 'x', 'missing'], ['lib.nope.deep', 'x', 'missing'],
   ['aliased.short', 'go', 'found'], ['aliased.short', 'gone', 'missing'], ['aliased.other', 'x', 'unknown'],
   ['lazy', 'x', 'unknown'], ['stubbed', 'a', 'found'], ['stubbed', 'b', 'missing'], ['binary', 'x', 'unknown'], ['starry', 'get', 'found'], ['starry', 'x', 'unknown'],
+  ['maybe', 'always', 'found'], ['maybe', 'either', 'found'], ['maybe', 'third', 'found'], ['maybe', 'sometimes', 'unknown'], ['maybe', 'promised', 'found'], ['maybe', 'nested', 'unknown'], ['passes', 'sometimes', 'unknown'], ['passes', 'always', 'found'], ['passes', 'starred', 'unknown'],
+  ['here', 'mine', 'found'], ['here', 'theirs', 'unknown'], ['here', 'module_a', 'found'], ['here', 'module_b', 'unknown'], ['here', 'old', 'unknown'], ['here', 'new', 'found'], ['here', 'neither', 'missing'],
   ['space', 'part', 'found'], ['space', 'other', 'unknown'], ['space.other', 'x', 'unknown'], ['space.part', 'x', 'found'],
   ['os.path', 'join', 'found'], ['os.path', 'joinpath', 'missing'], ['json', 'parse', 'missing'], ['json', 'loads', 'found'], ['json.dumps', 'x', 'missing'], ['json.codecs', 'open', 'unknown'], ['sys', 'argv', 'unknown'],
 ];
@@ -51,7 +59,7 @@ function comparePython(pairs, cwd) {
 }
 
 test('Python: check and show agree, on names with a known answer', { skip: noPython }, (t) => {
-  const cwd = project(t, { '.venv/pyvenv.cfg': '', ...Object.fromEntries(Object.entries(PACKAGES).map(([p, c]) => [`.venv/Lib/site-packages/${p}`, c])) });
+  const cwd = project(t, { '.venv/pyvenv.cfg': 'version = 3.7.9\n', ...Object.fromEntries(Object.entries(PACKAGES).map(([p, c]) => [`.venv/Lib/site-packages/${p}`, c])) });
   const shown = comparePython(EXPECTED, cwd);
   assert.deepEqual(EXPECTED.map(([m, n], i) => [m, n, shown[i]]), EXPECTED);
 });
@@ -59,7 +67,7 @@ test('Python: check and show agree, on names with a known answer', { skip: noPyt
 test('Python: check, show and the interpreter agree on the standard library', { skip: noPython }, (t) => {
   const cwd = project(t, {});
   const lists = askPython({ op: 'batch', requests: STDLIB.map((module) => ({ op: 'list', module })) }, { cwd }).answers;
-  const pairs = STDLIB.flatMap((module, i) => [...(lists[i].items ?? []).filter((x) => !x.condition).map((x) => x.name), ...(KNOWN[module] ?? []), ...INVENTED].map((name) => [module, name]));
+  const pairs = STDLIB.flatMap((module, i) => [...(lists[i].items ?? []).map((x) => x.name), ...(KNOWN[module] ?? []), ...INVENTED].map((name) => [module, name]));
   assert.ok(pairs.length > 600, `${pairs.length} pairs`);
   const shown = comparePython(pairs, cwd);
   const code = `import json, sys, warnings

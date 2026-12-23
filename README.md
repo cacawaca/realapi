@@ -78,6 +78,8 @@ A wrong signature is worse than none. Signatures are copied from the file, not r
 - `check` looks at imports and at `name.member` directly on an import. It does not infer types, so `z.string().emial()` or a wrong argument passes. **If your project uses TypeScript, `tsc --noEmit` finds more; for Python, pyright or mypy do.** `check` is for plain JavaScript, untyped Python, snippets and quick answers.
 - If the name of an import is declared again anywhere in the file, its members are not checked.
 - Type operators (`Pick`, `Omit`, mapped and conditional types) are shown as written, not evaluated.
+- Python code behind `if sys.platform` or `if sys.version_info` is judged for this computer and the project's Python. A name behind any other condition, such as `if hasattr(os, "fork")`, is UNKNOWN, but its signature is shown.
+- A package is not checked when the project has Python code of the same name; `--verbose` lists such names.
 - JavaScript without types gives parameter names only. Python attributes created with `setattr` are not seen.
 - Not supported: Yarn Plug'n'Play, code inside `.vue` and `.svelte` files, zipped Python packages.
 
@@ -85,7 +87,7 @@ A wrong signature is worse than none. Signatures are copied from the file, not r
 
 Development runs compared realapi with the TypeScript compiler on 541 entry points of installed packages (zod, hono, discord.js, lodash, React, Azure and OpenTelemetry SDKs and others). Of 26,251 exported names it listed 26,013; the other 238 were all in lists that realapi itself marked as incomplete. It listed none that the compiler does not know. Of 8,639 classes and interfaces, 8,161 had exactly the same members, 460 were marked as incomplete, and 18 differed without a warning, mostly because their keys are enum values.
 
-`check` was also run on published code, which should be free of invented names. In about 5,500 JavaScript files (22,500 names) it reports nothing and calls 159 names uncertain. In 12 Python packages (43,000 names) it calls 3,199 uncertain, mostly from compiled modules, and reports 10, and each name is really absent; for example, reportlab still has a `from string import letters`, which Python 3 removed.
+`check` was also run on published code, which should be free of invented names. In about 5,500 JavaScript files (22,500 names) it reports nothing and calls 159 names uncertain. In 12 Python packages (43,000 names) it calls 3,416 uncertain, mostly from compiled modules, and reports 10, and each name is really absent; for example, reportlab still has a `from string import letters`, which Python 3 removed.
 
 Python signatures are compared with `inspect` for the standard library only, because checking other packages that way would mean running them.
 

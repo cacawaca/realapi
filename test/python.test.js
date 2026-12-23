@@ -88,6 +88,23 @@ from lib import skipped  # realapi: ignore
   assert.match(run('def (').error, /cannot parse/);
 });
 
+py('a name that exists only under a condition: the signature is shown, the verdict stays open', (t) => {
+  const cwd = project(t, venv({ 'lib.py': 'if hasattr(os, "fork"):\n    def spawn(cmd): ...\n' }));
+  const result = show('lib', 'spawn', { cwd });
+  assert.equal(result.state, 'unknown');
+  assert.match(result.reason, /defined only if hasattr\(os, 'fork'\)/);
+  assert.equal(result.detail.decls[0].signature, 'def spawn(cmd)');
+});
+
+py('only Python code in the project hides an installed module', (t) => {
+  const files = { 'json/data.txt': '', 'textwrap/__init__.py': '', 'src/app.py': '', 'sys/x.py': '' };
+  const cwd = project(t, { ...files, 'pyproject.toml': '' });
+  const result = checkSource('import json, textwrap, sys\njson.nope; textwrap.nope; sys.nope', join(cwd, 'src/app.py'));
+  assert.deepEqual(result.findings.map((f) => f.name), ['nope'], 'a folder without Python files is not a module');
+  assert.deepEqual(result.projectModules, ['textwrap']);
+  assert.equal(result.unknown[0].module, 'sys', 'built into the interpreter, so no folder can replace it');
+});
+
 py('signatures agree with inspect for the standard library', () => {
   const code = `import importlib, inspect, json, sys
 out = {}

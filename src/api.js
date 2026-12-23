@@ -204,9 +204,10 @@ export function show(spec, symbolName, { cwd = process.cwd(), lang, python } = {
 
 function showPython(found, name, symbolName) {
   const base = { ...pythonHead(found, name), asked: symbolName };
-  if (found.state === 'found') {
+  if (found.item) {
+    // With state `unknown` the signature is known, but not whether the name exists on this system.
     const { item } = found;
-    return { ...base, state: 'found', detail: { ...item, decls: item.decls, members: item.members?.map((m) => ({ ...m, fullDoc: m.doc, doc: summary(m.doc) })), problems: item.problems ?? [] } };
+    return { ...base, state: found.state, at: found.at, reason: found.reason, detail: { ...item, decls: item.decls, members: item.members?.map((m) => ({ ...m, fullDoc: m.doc, doc: summary(m.doc) })), problems: item.problems ?? [] } };
   }
   const last = found.at.split('.').at(-1);
   const names = found.members ?? [...found.items.map((i) => i.name), ...found.submodules, ...found.hidden];

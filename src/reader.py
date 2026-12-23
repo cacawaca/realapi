@@ -4,6 +4,7 @@ Started by python.js as `python -I -S reader.py`, one JSON request on stdin, one
 """
 import ast
 import json
+import operator
 import os
 import re
 import sys
@@ -26,19 +27,23 @@ class Module:
         self.names = {}         # name -> list of bindings (kind, node, extra)
         self.stars = []         # modules in `from x import *`
         self.all = None
+        self.promised = set()   # names in __all__ without any condition
         self.all_complete = True
+        self.elsewhere = []     # (condition, Module) for code that does not run on this system or Python version
         self.registers = False  # does the file put modules into sys.modules
         self.dynamic = None     # why names may exist that the source does not show
 
 
 class Reader:
-    def __init__(self, paths):
+    def __init__(self, paths, version=None):
+        self.version = version  # (major, minor) of the Python the packages belong to; None when unknown
         self.paths = [p for p in dict.fromkeys(os.path.realpath(p) for p in paths) if os.path.isdir(p)]
         self.cache = {}
         self.folders = {}       # folder -> {entry name: is it a folder}
         self.owners = {}
         self.found = {}         # finished lookups
-        self.conditions = {}    # id(node) -> condition it is defined under
+        self.conditions = {}    # id(node) -> ((test, truth), ...) it is defined under
+        self.provisos = {}      # (module name, name) -> condition that must hold for the name to exist
 
     # ---------------------------------------------------------------- finding files
 
@@ -142,7 +147,7 @@ class Reader:
             node = module.names["__getattr__"][0][1]
             module.dynamic = "line %d: a module-level __getattr__ can provide more names" % node.lineno
 
-    def body(self, module, statements, condition=None):
+    def body(self, module, statements, condition=()):
         def add(name, kind, node, extra=None):
             if condition:
                 self.conditions[id(node)] = condition
@@ -166,11 +171,12 @@ class Reader:
                 source = self.absolute(module, node)
                 for alias in node.names:
                     if alias.name == "*":
+                        self.conditions[id(node)] = condition
                         module.stars.append((source, node))
                     else:
                         add(alias.asname or alias.name, "import", node, (source, alias.name))
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                self.assignment(module, node, add)
+                self.assignment(module, node, add, condition)
             elif isinstance(node, ast.Delete) and not condition:
                 for target in node.targets:
                     module.names.pop(getattr(target, "id", None), None)
@@ -181,28 +187,72 @@ class Reader:
                     for name in self.targets(node.target):
                         add(name, "variable", node)
                 test = ast.unparse(node.test) if isinstance(node, ast.If) else None
-                self.body(module, node.body, joined(condition, test))
-                self.body(module, node.orelse, joined(condition, test and "not (%s)" % test))
+                truth = self.truth(node.test) if test else None
+                if truth is not None:
+                    self.body(module, node.body if truth else node.orelse, condition)
+                    inactive = node.orelse if truth else node.body
+                    if inactive:
+                        other = Module(module.name, module.file, module.root, module.folder)
+                        self.body(other, inactive)
+                        module.elsewhere.append(("not (%s)" % test if truth else test, other))
+                    continue
+                self.body(module, node.body, condition + ((test, True),) if test else condition)
+                self.body(module, node.orelse, condition + ((test, False),) if test else condition)
             elif isinstance(node, ast.With):
                 self.body(module, node.body, condition)
             elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
                 for part in [node.body] + [h.body for h in node.handlers] + [node.orelse, node.finalbody]:
                     self.body(module, part, condition)
             elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                self.all_call(module, node.value)
+                self.all_call(module, node.value, condition)
                 if any(isinstance(a, ast.Name) and a.id == "__name__" for a in node.value.args):  # IntEnum._convert_(..., __name__, ...)
                     module.dynamic = module.dynamic or "line %d: %s may add names to the module" % (node.lineno, ast.unparse(node.value.func))
+
+    def truth(self, test):
+        """True or False for tests of the platform and the Python version, None for all others."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            inner = self.truth(test.operand)
+            return None if inner is None else not inner
+        if isinstance(test, ast.BoolOp):
+            parts = [self.truth(v) for v in test.values]
+            decisive = isinstance(test.op, ast.Or)  # one True decides `or`, one False decides `and`
+            return decisive if decisive in parts else None if None in parts else not decisive
+        if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "startswith" and len(test.args) == 1:
+            subject, values = self.known(test.func.value), literal(test.args[0])
+            return subject.startswith(values) if isinstance(subject, str) and isinstance(values, (str, tuple)) else None
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return None
+        left, right = self.known(test.left), literal(test.comparators[0])
+        compare = COMPARE.get(type(test.ops[0]))
+        if left is None or right is None or compare is None:
+            return None
+        if isinstance(left, tuple) and not (isinstance(right, tuple) and all(isinstance(n, int) for n in right[:2])):
+            return None
+        if isinstance(left, tuple) and len(right) > 2:
+            if left == right[:2]:
+                return None  # depends on the patch release
+            right = right[:2]
+        elif isinstance(left, tuple) and len(right) == 2 and left == right and isinstance(test.ops[0], (ast.Gt, ast.LtE, ast.Eq, ast.NotEq)):
+            return isinstance(test.ops[0], (ast.Gt, ast.NotEq))  # (3, 12, 1) > (3, 12)
+        try:
+            return bool(compare(left, right))
+        except TypeError:
+            return None
+
+    def known(self, node):
+        text = ast.unparse(node).lstrip("_")
+        return {"sys.platform": sys.platform, "os.name": os.name, "sys.version_info": self.version, "sys.version_info[:2]": self.version}.get(text)
 
     @staticmethod
     def targets(node):
         return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
 
-    def assignment(self, module, node, add):
+    def assignment(self, module, node, add, condition):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
             if isinstance(target, ast.Name) and target.id == "__all__":
                 if node.value is not None:
-                    self.set_all(module, node.value, isinstance(node, ast.AugAssign))
+                    self.set_all(module, node.value, isinstance(node, ast.AugAssign), condition)
             elif isinstance(target, (ast.Name, ast.Tuple, ast.List, ast.Starred)):
                 if isinstance(node, ast.AugAssign):
                     continue
@@ -212,7 +262,7 @@ class Reader:
                     module.all_complete = False
                     module.dynamic = module.dynamic or "line %d: names come from %s" % (node.lineno, ast.unparse(node.value)[:60])
 
-    def set_all(self, module, value, extend):
+    def set_all(self, module, value, extend, condition):
         if not extend:
             module.all, module.all_complete = [], True
         module.all = module.all if module.all is not None else []
@@ -225,18 +275,20 @@ class Reader:
                 for item in part.elts:
                     if isinstance(item, ast.Constant) and isinstance(item.value, str):
                         module.all.append(item.value)
+                        if not condition:
+                            module.promised.add(item.value)
                     else:
                         module.all_complete = False
             else:
                 module.all_complete = False
 
-    def all_call(self, module, call):
+    def all_call(self, module, call, condition):
         function = call.func
         if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id == "__all__" and call.args:
             if function.attr == "extend":
-                self.set_all(module, call.args[0], True)
+                self.set_all(module, call.args[0], True, condition)
             elif function.attr == "append":
-                self.set_all(module, ast.List(elts=[call.args[0]]), True)
+                self.set_all(module, ast.List(elts=[call.args[0]]), True, condition)
 
     @staticmethod
     def absolute(module, node):
@@ -280,6 +332,8 @@ class Reader:
                     defs.extend(d for d in found[1] if d not in defs)
                 elif first is None or (first[0] != "module" and found[0] == "module"):
                     first = found
+            if defs or first[0] == "module":
+                self.settle(module, name, bindings)
             if defs:
                 return "defs", defs
             if first[0] == "missing":
@@ -298,12 +352,18 @@ class Reader:
                 continue
             state, value = self.lookup(target, name, seen)
             if state in ("defs", "module"):
+                proviso = self.provisos.get((target.name, name)) or shown_condition(self.conditions.get(id(node), ()))
+                if proviso and name not in module.promised:
+                    self.provisos[key] = proviso
                 return state, value
             if state == "unknown":
                 reason = reason or value
         submodule = self.find(module.name + "." + name) if module.folder else None
         if submodule:
             return "module", submodule
+        for condition, other in module.elsewhere:
+            if name in other.names or any(self.lookup(target, name, seen)[0] != "missing" for target in (self.find(source) for source, _ in other.stars) if target):
+                return "unknown", "%s: defined only if %s, which is not the case here" % (module.file, condition)
         if module.dynamic:
             return "unknown", "%s: %s" % (module.file, module.dynamic)
         if reason:
@@ -311,6 +371,25 @@ class Reader:
         if module.file is None:
             return "unknown", "%s is a namespace package; other distributions can add to it" % module.name
         return "missing", None
+
+    def settle(self, module, name, bindings):
+        """Records under which condition a name exists, unless some definition is always reached."""
+        paths = [self.conditions.get(id(node), ()) for _, node, _ in bindings]
+        sources = [self.provisos.get((extra[0], extra[1])) if kind == "import" else None for kind, _, extra in bindings]
+        if name in module.promised or not any(paths) and not all(sources):
+            return
+        if covered(paths):
+            if all(sources):
+                self.provisos[(module.name, name)] = sources[0]
+        elif not (module.dynamic and any(test.split(".")[-1] == "TYPE_CHECKING" for path in paths for test, _ in path)):  # __getattr__ provides it
+            self.provisos[(module.name, name)] = " / ".join(dict.fromkeys(shown_condition(p) for p in paths))[:200]
+
+    def item(self, module, name):
+        """One name of a module, described for lists."""
+        found = self.describe(name, *self.lookup(module, name))
+        if (module.name, name) in self.provisos:
+            found["condition"] = self.provisos[(module.name, name)]
+        return found
 
     def resolve_module(self, name):
         """What `import name` would give, for every command: (state, value, outer module, part).
@@ -402,9 +481,6 @@ class Reader:
         decls = [{"signature": signature(k, n, name), "file": m.file, "line": n.lineno} for k, n, m in value]
         unique = [d for i, d in enumerate(decls) if d not in decls[:i]]
         item = {"name": name, "kind": kind, "decls": unique, "doc": ast.get_docstring(documented) if documented else ""}
-        conditions = [self.conditions.get(id(n)) for k, n, m in value]
-        if all(conditions):
-            item["condition"] = " / ".join(dict.fromkeys(conditions))[:200]
         if any(k != "variable" and deprecated(n) for k, n, m in value):
             item["deprecated"] = True
         return item
@@ -446,6 +522,11 @@ class Reader:
                     for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
                         for name in self.targets(target):
                             add(name, "attribute", statement, signature("variable", statement, name))
+                elif isinstance(statement, ast.If) and self.truth(statement.test) is not None:
+                    active, other = (statement.body, statement.orelse) if self.truth(statement.test) else (statement.orelse, statement.body)
+                    walk(active)
+                    if other:
+                        problems.append("%s:%d: more members on other systems or versions, see `if %s`" % (module.file, statement.lineno, ast.unparse(statement.test)))
                 elif isinstance(statement, (ast.If, ast.Try)):
                     walk(statement.body)
                     walk(statement.orelse)
@@ -495,6 +576,17 @@ class Reader:
         return state, value
 
 
+COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
+           ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
+
+
+def literal(node):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+
+
 def written_globals(tree):
     """Why names may exist that no statement defines: exec(), globals()[name] = ..., setattr(module, ...)."""
     reading = set()
@@ -517,8 +609,18 @@ def written_globals(tree):
     return None
 
 
-def joined(outer, test):
-    return " and ".join(t for t in (outer, test) if t) or None
+def shown_condition(path):
+    return " and ".join(test if truth else "not (%s)" % test for test, truth in path)
+
+
+def covered(paths, depth=0):
+    """Does one of the paths apply whatever the tests give? True for `if a: ... elif b: ... else: ...`."""
+    if any(not path for path in paths):
+        return True
+    if not paths or depth > 12:
+        return False
+    first = paths[0][0][0]
+    return all(covered([tuple(p for p in path if p[0] != first) for path in paths if (first, not truth) not in path], depth + 1) for truth in (True, False))
 
 
 def deprecated(node):
@@ -622,7 +724,7 @@ def request_list(reader, request):
     if not module:
         return dict(why, found=False)
     names, problems = reader.public(module)
-    items = [reader.describe(n, *reader.lookup(module, n)) for n in names]
+    items = [reader.item(module, n) for n in names]
     if request.get("deep"):
         for item, name in zip(items, names):
             state, value = reader.lookup(module, name)
@@ -642,22 +744,27 @@ def request_show(reader, request):
     parts = request["symbol"].split(".")
     state, value = reader.lookup(module, parts[0])
     path = [parts[0]]
+    proviso = reader.provisos.get((module.name, parts[0]))
     rest = parts[1:]
     while rest and state == "module":
         module = value
         state, value = reader.lookup(value, rest[0])
+        proviso = proviso or reader.provisos.get((module.name, rest[0]))
         path.append(rest.pop(0))
     if state in ("missing", "unknown"):
         answer.update(state=state, reason=value, at=".".join(path), scope=module.name)
         if len(path) > 1:
             names, problems = reader.public(module)
-            answer["items"] = [reader.describe(n, *reader.lookup(module, n)) for n in names]
+            answer["items"] = [reader.item(module, n) for n in names]
         return answer
     item = reader.describe(path[-1], state, value)
+    verdict = {"state": "found"}
+    if proviso:  # the signature is known, whether the name exists here is not
+        verdict = {"state": "unknown", "at": request["symbol"], "reason": "%s: defined only if %s" % (module.file, proviso)}
     if state == "module":
         names, problems = reader.public(value)
         item["members"] = [dict(name=d["name"], kind=d["kind"], doc=d["doc"], **(d["decls"][-1] if d["decls"] else {"signature": d["name"], "file": "", "line": 0}))
-                           for d in (reader.describe(n, *reader.lookup(value, n)) for n in names)]
+                           for d in (reader.item(value, n) for n in names)]
         item["problems"] = problems
     else:
         classes = [(n, m) for k, n, m in value if k == "class"]
@@ -673,7 +780,7 @@ def request_show(reader, request):
             if hits:
                 item = {"name": ".".join(path + rest), "kind": hits[-1]["kind"], "decls": [{k: h[k] for k in ("signature", "file", "line")} for h in hits],
                         "doc": hits[-1]["doc"], "from": hits[-1].get("from"), "deprecated": any(h.get("deprecated") for h in hits)}
-                answer.update(state="found", item=item)
+                answer.update(verdict, item=item)
                 return answer
             answer.update(state="unknown" if item.get("problems") else "missing", reason=(item.get("problems") or [None])[0], at=".".join(path + rest),
                           scope=".".join(path), members=[m["name"] for m in item["members"]])
@@ -681,7 +788,7 @@ def request_show(reader, request):
         answer.update(state="unknown", reason="%s is a %s; its attributes cannot be followed further without running code" % (".".join(path), item["kind"]), at=".".join(parts), scope=".".join(path))
         return answer
     item["name"] = ".".join(path)
-    answer.update(state="found", item=item)
+    answer.update(verdict, item=item)
     return answer
 
 
@@ -711,7 +818,7 @@ def check_file(reader, request):
     nodes = list(ast.walk(tree))
     skip = guarded(nodes)
     ignored = {i + 1 for i, line in enumerate(request["text"].splitlines()) if "realapi: ignore" in line}
-    own = set(request.get("own", []))
+    own = set(request.get("own", [])) - set(sys.builtin_module_names)  # those are found before any file
     bound = {}
 
     def decide(module, name, node, state, reason, candidates=None):
@@ -730,7 +837,11 @@ def check_file(reader, request):
 
     def judge(module, name, node):
         state, value = reader.lookup(module, name)
-        decide(module, name, node, state, value)
+        proviso = reader.provisos.get((module.name, name))
+        if proviso:
+            decide(module, name, node, "unknown", "%s: defined only if %s" % (module.file, proviso))
+        else:
+            decide(module, name, node, state, value)
         return state, value
 
     def resolve(name, node):
@@ -808,7 +919,8 @@ def check_file(reader, request):
 def main():
     sys.setrecursionlimit(5000)
     request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    reader = Reader(request["paths"])
+    version = request.get("version", "")  # None: the environment does not say; missing: the Python that runs this
+    reader = Reader(request["paths"], sys.version_info[:2] if version == "" else version and tuple(version))
     handlers = {"list": request_list, "show": request_show, "check": request_check}
     if request["op"] == "batch":
         answer = {"answers": [handlers[r["op"]](reader, r) for r in request["requests"]]}

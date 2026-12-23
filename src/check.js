@@ -12,6 +12,7 @@ import { langOf, tokenize } from './scan.js';
 
 const JS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
 const PY = new Set(['.py', '.pyi']);
+const PROJECT_ROOT = new Set(['.git', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'package.json', '.venv', 'venv']);
 const SKIP = new Set(['node_modules', 'dist', 'build', 'coverage', 'vendor', 'venv', '__pycache__', 'site-packages']);
 
 /**
@@ -62,17 +63,30 @@ function checkPython(sources, python) {
   return results;
 }
 
-// Modules next to the file, or in the folders above it, belong to the project and may hide installed ones.
+// Modules next to the file, or in the folders above it up to the project root, belong to the project and may hide installed ones.
 function neighbours(file) {
   const own = new Set();
   let dir = dirname(resolve(file));
   for (let i = 0; i < 6; i++) {
-    if (/[\\/](?:site|dist)-packages$/.test(dir)) break;
-    try { for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory() || e.name.endsWith('.py')) own.add(e.name.replace(/\.py$/, '')); } catch { break; }
-    if (dirname(dir) === dir) break;
+    if (/[\\/](?:site|dist)-packages$/.test(dir) || dirname(dir) === dir) break; // the root holds /sys and /lib, not modules
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { break; }
+    for (const e of entries) {
+      if (e.isDirectory() ? hasPython(join(dir, e.name)) : e.name.endsWith('.py')) own.add(e.name.replace(/\.py$/, ''));
+    }
+    if (entries.some((e) => PROJECT_ROOT.has(e.name))) break;
     dir = dirname(dir);
   }
   return [...own];
+}
+
+// Python files in the folder, or one level down for packages without __init__.py.
+function hasPython(folder) {
+  try {
+    const entries = readdirSync(folder, { withFileTypes: true });
+    return entries.some((e) => /\.pyi?$/.test(e.name))
+      || entries.some((e) => e.isDirectory() && !SKIP.has(e.name) && !e.name.startsWith('.') && readdirSync(join(folder, e.name)).some((n) => /\.pyi?$/.test(n)));
+  } catch { return false; }
 }
 
 function pythonResult(answer) {

@@ -68,19 +68,21 @@ export function searchPaths(cwd, explicit) {
   const python = interpreter(explicit);
   const env = explicit ? null : environment(cwd);
   let site = env ? sitePackages(env) : python.site;
+  let config = '';
   if (env) {
-    let config = '';
     try { config = readFileSync(join(env, 'pyvenv.cfg'), 'utf8'); } catch { /* conda */ }
     if (/^include-system-site-packages\s*=\s*true/im.test(config)) site = [...site, ...python.site];
   }
-  return { python, env, paths: [...site, ...site.flatMap(linked), ...python.stdlib] };
+  // Code behind `if sys.version_info ...` depends on the Python of the environment, which need not be the one that reads it.
+  const version = env ? /^version(?:_info)?\s*=\s*(\d+)\.(\d+)/m.exec(config)?.slice(1).map(Number) ?? null : undefined;
+  return { python, env, version, paths: [...site, ...site.flatMap(linked), ...python.stdlib] };
 }
 
 /** Sends one request to reader.py. */
 export function askPython(request, { cwd, python: explicit } = {}) {
-  const { python, env, paths } = searchPaths(cwd, explicit);
+  const { python, env, version, paths } = searchPaths(cwd, explicit);
   const run = spawnSync(python.exe, [...ISOLATED, READER], {
-    input: JSON.stringify({ ...request, paths }), encoding: 'utf8', timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    input: JSON.stringify({ ...request, paths, version }), encoding: 'utf8', timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
   });
   if (run.status !== 0) throw new PythonError(`The Python reader failed: ${(run.stderr || run.error?.message || `exit code ${run.status}`).trim().split('\n').at(-1)}`);
   return { ...JSON.parse(run.stdout), env, paths };
